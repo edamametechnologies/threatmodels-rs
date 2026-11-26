@@ -9,12 +9,22 @@ use undeadlock::{CustomDashMap, CustomRwLock};
 
 /// Ed25519-signed manifests authenticating the published models.
 pub mod authenticity;
+/// Test signing keys and kept copies for the tests of crates that use this
+/// one (the non-default `testing` feature, which only test builds turn on)
+/// and of this crate's own unit tests. No key here is, or may become, a
+/// production key.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub mod testing;
 /// Shared HTTP client construction (workspace TLS trust policy / platform verifier).
 pub mod tls;
+/// The last verified download of each model, kept across a restart.
+pub mod verified_copy;
 
 pub use authenticity::{
     FileHashMismatch, ManifestScope, ModelAuthenticator, TrustedKey, VerifiedManifest,
 };
+pub use verified_copy::{CopyLoad, CopyRefusal, VerifiedCopyStore};
 
 const BASE_URL: &str = "https://raw.githubusercontent.com/edamametechnologies/threatmodels";
 static TIMEOUT: Duration = Duration::from_secs(120);
@@ -148,6 +158,9 @@ pub enum ModelProvenance {
     Downloaded,
     /// Downloaded and matched against an Ed25519-signed manifest.
     DownloadedVerified,
+    /// A download that matched its signed manifest, kept from an earlier run
+    /// and checked again at this start ([`verified_copy`]).
+    StoredVerified,
 }
 
 impl ModelProvenance {
@@ -157,6 +170,7 @@ impl ModelProvenance {
             ModelProvenance::Custom => 1,
             ModelProvenance::Downloaded => 2,
             ModelProvenance::DownloadedVerified => 3,
+            ModelProvenance::StoredVerified => 4,
         }
     }
 
@@ -165,18 +179,20 @@ impl ModelProvenance {
             1 => ModelProvenance::Custom,
             2 => ModelProvenance::Downloaded,
             3 => ModelProvenance::DownloadedVerified,
+            4 => ModelProvenance::StoredVerified,
             _ => ModelProvenance::Embedded,
         }
     }
 
     /// Stable name for status reports: `embedded`, `custom`, `downloaded`,
-    /// `downloaded_verified`.
+    /// `downloaded_verified`, `stored_verified`.
     pub fn as_str(self) -> &'static str {
         match self {
             ModelProvenance::Embedded => "embedded",
             ModelProvenance::Custom => "custom",
             ModelProvenance::Downloaded => "downloaded",
             ModelProvenance::DownloadedVerified => "downloaded_verified",
+            ModelProvenance::StoredVerified => "stored_verified",
         }
     }
 }
@@ -256,6 +272,29 @@ pub struct CloudModel<T: CloudSignature + Send + Sync + 'static> {
     /// refused download whose manifest still names this version is a
     /// manifest that has not caught up with its file (see `update`).
     held_sha256: Arc<CustomRwLock<Option<String>>>,
+    /// The embedded snapshot, as a kept copy is compared with it.
+    embedded_version: Arc<verified_copy::EmbeddedVersion>,
+    /// Where this model's verified downloads are kept, when the model was
+    /// given a store of its own; otherwise the process's ([`verified_copy::installed`]).
+    copy_store: Option<VerifiedCopyStore>,
+    /// What became of the kept copy at this model's start: set once, by the
+    /// start or by [`CloudModel::adopt_verified_copy`], whichever ran.
+    copy_load: Arc<OnceLock<CopyLoad>>,
+}
+
+/// Run `f`, a file read and a signature check, off the async executor's
+/// workers when it runs on a multi-threaded runtime (`block_in_place`); on a
+/// current-thread runtime, or outside one, in place. A model's start inside
+/// a lazy static (`initialize`) is synchronous wherever it is first touched:
+/// the process that keeps its models current touches the ones it knows
+/// from a blocking thread (`edamame_foundation::model_copies`).
+fn off_the_executor<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
 }
 
 /// A published version whose download did not verify.
@@ -271,6 +310,11 @@ where
 {
     /// Initializes the CloudModel with built-in data. Only the parsed value
     /// is kept: `builtin` may be a decoded buffer the caller drops afterwards.
+    ///
+    /// When the process installed a store of verified copies
+    /// ([`verified_copy::install`]), the model starts from its kept copy
+    /// instead, if that copy passes every check (see [`verified_copy`]); a
+    /// refused copy is removed and the model starts from `builtin`.
     pub fn initialize<F>(file_name: String, builtin: &str, parser: F) -> Result<Self>
     where
         F: Fn(&str) -> Result<T>,
@@ -279,8 +323,9 @@ where
             .with_context(|| format!("Failed to parse built-in data for file: {}", file_name))?;
 
         let builtin_data = Arc::new(initial_data.clone());
+        let embedded_version = verified_copy::EmbeddedVersion::of(builtin);
 
-        let model = Self {
+        let mut model = Self {
             data: Arc::new(CustomRwLock::new(initial_data)),
             file_name,
             is_custom: Arc::new(AtomicBool::new(false)),
@@ -292,12 +337,176 @@ where
             last_authenticity_error: Arc::new(CustomRwLock::new(None)),
             refused_download: Arc::new(CustomRwLock::new(None)),
             refused_download_backoff: REFUSED_DOWNLOAD_BACKOFF,
-            held_sha256: Arc::new(CustomRwLock::new(Some(authenticity::sha256_hex(
-                builtin.as_bytes(),
-            )))),
+            held_sha256: Arc::new(CustomRwLock::new(Some(embedded_version.sha256.clone()))),
+            embedded_version: Arc::new(embedded_version),
+            copy_store: None,
+            copy_load: Arc::new(OnceLock::new()),
         };
+        if let Some(store) = verified_copy::installed() {
+            model.start_from_kept_copy(store.clone(), &parser);
+        }
         model.register();
         Ok(model)
+    }
+
+    /// Keep this model's verified downloads in `store` and, unless the
+    /// model's start already decided its copy, start from the copy kept
+    /// there. A builder: call it before the model is shared.
+    pub fn with_verified_copy_store<F>(mut self, store: VerifiedCopyStore, parser: F) -> Self
+    where
+        F: Fn(&str) -> Result<T>,
+    {
+        self.copy_store = Some(store.clone());
+        if self.copy_load.get().is_none() {
+            self.start_from_kept_copy(store, &parser);
+        }
+        self
+    }
+
+    /// The start's reading of the kept copy, before the model is shared.
+    fn start_from_kept_copy<F>(&mut self, store: VerifiedCopyStore, parser: &F)
+    where
+        F: Fn(&str) -> Result<T>,
+    {
+        let (outcome, loaded) = self.read_kept_copy(&store, self.authenticator.as_deref(), parser);
+        if let Some((data, sha256)) = loaded {
+            self.data = Arc::new(CustomRwLock::new(data));
+            self.held_sha256 = Arc::new(CustomRwLock::new(Some(sha256)));
+            self.set_provenance(ModelProvenance::StoredVerified);
+        }
+        let _ = self.copy_load.set(outcome);
+    }
+
+    /// Read, check and parse the copy kept in `store`; a refused copy is
+    /// removed. Returns the outcome and, when it was taken, the data with
+    /// the SHA-256 of the version it holds.
+    fn read_kept_copy<F>(
+        &self,
+        store: &VerifiedCopyStore,
+        authenticator: Option<&ModelAuthenticator>,
+        parser: &F,
+    ) -> (CopyLoad, Option<(T, String)>)
+    where
+        F: Fn(&str) -> Result<T>,
+    {
+        let checked = match verified_copy::read_record(store, &self.file_name) {
+            Ok(None) => return (CopyLoad::Absent, None),
+            Ok(Some(record)) => verified_copy::check_record(
+                record,
+                &self.file_name,
+                store,
+                &self.embedded_version,
+                authenticator,
+            ),
+            Err(refusal) => Err(refusal),
+        };
+        let loaded = checked.and_then(|copy| {
+            // The change token the refresh compares with the origin's `.sig`
+            // is the model's own `signature`, inside the bytes the signed
+            // manifest covers, as the parser reads it: never anything the
+            // record says of itself. A record could otherwise pin an older
+            // publication by naming the current `.sig`, and the first
+            // refresh would find it current. A model whose text carries no
+            // token holds none, so its first refresh downloads.
+            let data = parser(&copy.model)
+                .map_err(|e| verified_copy::CopyRefusal::Unparsable(format!("{e:#}")))?;
+            Ok((
+                data,
+                authenticity::sha256_hex(copy.model.as_bytes()),
+                copy.sequence,
+            ))
+        });
+        match loaded {
+            Ok((data, sha256, sequence)) => {
+                info!(
+                    "Starting '{}' from its verified download kept from an earlier run (manifest sequence {})",
+                    self.file_name, sequence
+                );
+                (CopyLoad::Loaded { sequence }, Some((data, sha256)))
+            }
+            Err(refusal) => {
+                warn!(
+                    "Removing the kept copy of '{}' and starting from the embedded data: {}",
+                    self.file_name,
+                    refusal.reason()
+                );
+                verified_copy::remove_record(store, &self.file_name);
+                (CopyLoad::Refused(refusal), None)
+            }
+        }
+    }
+
+    /// The store this model keeps its verified downloads in: its own, else
+    /// the process's.
+    fn effective_copy_store(&self) -> Option<VerifiedCopyStore> {
+        self.copy_store
+            .clone()
+            .or_else(|| verified_copy::installed().cloned())
+    }
+
+    /// Start from the kept copy now, for a model initialized before the
+    /// process installed its store: what [`CloudModel::initialize`] does for
+    /// a model initialized after. Takes the copy only while the model still
+    /// holds its embedded data and no update runs; a model whose start
+    /// already decided its copy is left as it is. Returns the outcome, or
+    /// `None` when no store is installed.
+    pub async fn adopt_verified_copy<F>(&self, parser: F) -> Option<CopyLoad>
+    where
+        F: Fn(&str) -> Result<T>,
+    {
+        let store = self.effective_copy_store()?;
+        Some(
+            self.adopt_verified_copy_with(&store, self.authenticator.as_deref(), parser)
+                .await,
+        )
+    }
+
+    /// [`CloudModel::adopt_verified_copy`] from `store`, checked with
+    /// `authenticator` (tests: a model whose own authenticator is the
+    /// production one).
+    #[doc(hidden)]
+    pub async fn adopt_verified_copy_with<F>(
+        &self,
+        store: &VerifiedCopyStore,
+        authenticator: Option<&ModelAuthenticator>,
+        parser: F,
+    ) -> CopyLoad
+    where
+        F: Fn(&str) -> Result<T>,
+    {
+        if let Some(decided) = self.copy_load.get() {
+            return decided.clone();
+        }
+        if self.is_custom.load(Ordering::Relaxed)
+            || self.provenance() != ModelProvenance::Embedded
+            || self
+                .update_in_progress
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            let _ = self.copy_load.set(CopyLoad::Superseded);
+            return self
+                .copy_load
+                .get()
+                .cloned()
+                .unwrap_or(CopyLoad::Superseded);
+        }
+        let (outcome, loaded) =
+            off_the_executor(|| self.read_kept_copy(store, authenticator, &parser));
+        if let Some((data, sha256)) = loaded {
+            *self.data.write().await = data;
+            *self.held_sha256.write().await = Some(sha256);
+            self.set_provenance(ModelProvenance::StoredVerified);
+        }
+        let _ = self.copy_load.set(outcome);
+        self.update_in_progress.store(false, Ordering::Release);
+        self.copy_load.get().cloned().unwrap_or(CopyLoad::Absent)
+    }
+
+    /// What became of this model's kept copy at its start; `None` when no
+    /// store was installed at its start and none was adopted since.
+    pub fn copy_load(&self) -> Option<CopyLoad> {
+        self.copy_load.get().cloned()
     }
 
     /// List this model in [`model_authenticity_states`].
@@ -375,6 +584,12 @@ where
             refused_download: Arc::new(CustomRwLock::new(None)),
             refused_download_backoff: REFUSED_DOWNLOAD_BACKOFF,
             held_sha256: Arc::new(CustomRwLock::new(None)),
+            embedded_version: Arc::new(verified_copy::EmbeddedVersion {
+                sha256: String::new(),
+                date: None,
+            }),
+            copy_store: None,
+            copy_load: Arc::new(OnceLock::new()),
         }
     }
 
@@ -547,6 +762,56 @@ where
         result
     }
 
+    /// Keep a verified download in the model's store, when it has one for
+    /// the branch it was downloaded from. A failure is logged: the model
+    /// holds the download either way, and the next start falls back to the
+    /// embedded data until its refresh.
+    async fn keep_verified_download(
+        &self,
+        branch: &str,
+        signature: String,
+        model: String,
+        evidence: authenticity::ManifestEvidence,
+    ) {
+        let Some(store) = self.effective_copy_store() else {
+            return;
+        };
+        if store.branch() != branch {
+            return;
+        }
+        if model.len() > verified_copy::MAX_COPY_MODEL_BYTES {
+            debug!(
+                "The verified download of '{}' is not kept: {} bytes, more than a copy keeps",
+                self.file_name,
+                model.len()
+            );
+            return;
+        }
+        let download = verified_copy::VerifiedDownload {
+            file_name: self.file_name.clone(),
+            branch: branch.to_string(),
+            signature,
+            embedded_sha256: self.embedded_version.sha256.clone(),
+            model,
+            evidence,
+        };
+        let file_name = self.file_name.clone();
+        let kept =
+            tokio::task::spawn_blocking(move || verified_copy::write_record(&store, download))
+                .await;
+        match kept {
+            Ok(Ok(())) => debug!("Kept the verified download of '{}'", file_name),
+            Ok(Err(e)) => warn!(
+                "The verified download of '{}' is not kept for the next start: {}",
+                file_name, e
+            ),
+            Err(e) => warn!(
+                "The verified download of '{}' is not kept for the next start: {}",
+                file_name, e
+            ),
+        }
+    }
+
     async fn perform_update<F, V>(
         &self,
         branch: &str,
@@ -638,6 +903,7 @@ where
 
         // Authenticate before parsing: an unverified download never reaches
         // the parser, the validator or `data`.
+        let mut evidence = None;
         let downloaded_provenance = match &self.authenticator {
             None => ModelProvenance::Downloaded,
             Some(authenticator) => match authenticator
@@ -662,6 +928,7 @@ where
                     *self.refused_download.write().await = None;
                     *self.held_sha256.write().await =
                         Some(authenticity::sha256_hex(json_text.as_bytes()));
+                    evidence = manifest.evidence().cloned();
                     ModelProvenance::DownloadedVerified
                 }
                 Err(err) => {
@@ -704,20 +971,25 @@ where
             },
         };
 
-        match parser(&json_text) {
+        let parsed = parser(&json_text);
+        match parsed {
             Ok(mut new_data) => {
                 // Run custom validator first
                 let validation_result = validator(self.builtin_data.as_ref(), &new_data)?;
 
                 match validation_result {
                     UpdateValidation::Accept => {
-                        new_data.set_signature(new_signature);
+                        new_data.set_signature(new_signature.clone());
                         {
                             let mut data = self.data.write().await;
                             *data = new_data;
                         }
                         self.set_provenance(downloaded_provenance);
                         info!("Successfully updated file: '{}'", self.file_name);
+                        if let Some(evidence) = evidence {
+                            self.keep_verified_download(branch, new_signature, json_text, evidence)
+                                .await;
+                        }
                         Ok(UpdateStatus::Updated)
                     }
                     UpdateValidation::RejectUseBuiltin => {
@@ -725,9 +997,15 @@ where
                             "Validator rejected downloaded data for '{}'. Restoring built-in data.",
                             self.file_name
                         );
-                        let mut data = self.data.write().await;
-                        *data = (*self.builtin_data).clone();
+                        {
+                            let mut data = self.data.write().await;
+                            *data = (*self.builtin_data).clone();
+                        }
                         self.set_provenance(ModelProvenance::Embedded);
+                        // The kept copy is no longer what this model holds.
+                        if let Some(store) = self.effective_copy_store() {
+                            verified_copy::remove_record(&store, &self.file_name);
+                        }
                         Ok(UpdateStatus::NotUpdated)
                     }
                     UpdateValidation::RejectKeepCurrent => {

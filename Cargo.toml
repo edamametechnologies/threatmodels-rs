@@ -35,6 +35,10 @@ http2 = ["reqwest/http2"]
 # Publish the signed manifests BEFORE shipping a client with it on: such a
 # client keeps its embedded models until a manifest verifies.
 model-signatures = []
+# Test signing keys and planted kept copies (`testing`), for the tests of
+# this crate and of the crates that keep models current. Never in a
+# production build: only dev-dependencies turn it on.
+testing = []
 
 [dependencies]
 # Local copy in order to allow rapid development/debug
@@ -60,6 +64,13 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serial_test = "3.1.1"
 chrono = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+# O_NOFOLLOW / O_NONBLOCK for reading a kept copy from the file itself.
+libc = "0.2"
+
+[dev-dependencies]
+threatmodels_rs = { path = ".", features = ["testing"] }
 
 [lib]
 name = "threatmodels_rs"

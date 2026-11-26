@@ -238,9 +238,27 @@ pub struct VerifiedManifest {
     pub issued_at: String,
     pub signer: Signer,
     files: BTreeMap<String, String>,
+    /// The manifest and its signature envelope as they were checked, when
+    /// they were fetched ([`ModelAuthenticator::verify_published_file`]):
+    /// what a kept copy of the file needs to be checked again at a later
+    /// start ([`crate::verified_copy`]).
+    evidence: Option<ManifestEvidence>,
+}
+
+/// A manifest and its signature envelope, byte for byte as served.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestEvidence {
+    pub manifest: Vec<u8>,
+    pub signature: Vec<u8>,
 }
 
 impl VerifiedManifest {
+    /// The manifest and its envelope as fetched, when this manifest was
+    /// fetched rather than given.
+    pub fn evidence(&self) -> Option<&ManifestEvidence> {
+        self.evidence.as_ref()
+    }
+
     /// Check `bytes` against the manifest entry for `path`. A hash mismatch
     /// is a [`FileHashMismatch`] (reachable through `Error::downcast_ref`),
     /// so a caller can tell which version the manifest names.
@@ -314,6 +332,10 @@ impl std::error::Error for FileHashMismatch {}
 pub struct ModelAuthenticator {
     roots: Vec<TrustedKey>,
     highest_sequence: [AtomicU64; 2],
+    /// The floors this authenticator was built with: what a manifest kept on
+    /// disk is checked against ([`ModelAuthenticator::verify_stored_file`]),
+    /// whatever this process accepted since.
+    embedded_floor: [u64; 2],
     now: fn() -> u64,
 }
 
@@ -329,6 +351,7 @@ impl ModelAuthenticator {
         Self {
             roots,
             highest_sequence: [AtomicU64::new(floor_exec), AtomicU64::new(floor_data)],
+            embedded_floor: [floor_exec, floor_data],
             now: unix_now,
         }
     }
@@ -490,6 +513,53 @@ impl ModelAuthenticator {
         manifest_bytes: &[u8],
         signature_bytes: &[u8],
     ) -> Result<VerifiedManifest> {
+        let floor = &self.highest_sequence[scope.index()];
+        let verified = self.check_manifest(
+            scope,
+            branch,
+            manifest_bytes,
+            signature_bytes,
+            floor.load(Ordering::Acquire),
+        )?;
+        floor.fetch_max(verified.sequence, Ordering::AcqRel);
+        Ok(verified)
+    }
+
+    /// Check a manifest, its envelope and the file `path` (`bytes`) kept on
+    /// disk from an earlier download ([`crate::verified_copy`]): the same
+    /// signature, scope and branch checks as a download, and a sequence not
+    /// lower than this build's embedded floor. The floor this process raised
+    /// since is not applied (copies of several models carry manifests of
+    /// different ages, each valid for its own file) and is not raised: a
+    /// copy is the start's data, not a newer publication.
+    pub fn verify_stored_file(
+        &self,
+        branch: &str,
+        path: &str,
+        bytes: &[u8],
+        manifest_bytes: &[u8],
+        signature_bytes: &[u8],
+    ) -> Result<VerifiedManifest> {
+        let scope = ManifestScope::for_path(path);
+        let verified = self.check_manifest(
+            scope,
+            branch,
+            manifest_bytes,
+            signature_bytes,
+            self.embedded_floor[scope.index()],
+        )?;
+        verified.check_file(path, bytes)?;
+        Ok(verified)
+    }
+
+    fn check_manifest(
+        &self,
+        scope: ManifestScope,
+        branch: &str,
+        manifest_bytes: &[u8],
+        signature_bytes: &[u8],
+        floor: u64,
+    ) -> Result<VerifiedManifest> {
         let envelope: SignatureEnvelope =
             serde_json::from_slice(signature_bytes).context("unreadable signature envelope")?;
         if envelope.format != MANIFEST_FORMAT {
@@ -515,21 +585,19 @@ impl ModelAuthenticator {
                 manifest.branch
             );
         }
-        let floor = &self.highest_sequence[scope.index()];
-        let current = floor.load(Ordering::Acquire);
-        if manifest.sequence < current {
+        if manifest.sequence < floor {
             bail!(
-                "manifest sequence {} is older than the accepted {current} (rollback refused)",
+                "manifest sequence {} is older than the accepted {floor} (rollback refused)",
                 manifest.sequence
             );
         }
-        floor.fetch_max(manifest.sequence, Ordering::AcqRel);
         Ok(VerifiedManifest {
             scope,
             sequence: manifest.sequence,
             issued_at: manifest.issued_at,
             signer,
             files: manifest.files,
+            evidence: None,
         })
     }
 
@@ -554,8 +622,12 @@ impl ModelAuthenticator {
             &format!("{base_url}/{branch}/{}", scope.signature_path()),
         )
         .await?;
-        let verified = self.verify_manifest(scope, branch, &manifest, &signature)?;
+        let mut verified = self.verify_manifest(scope, branch, &manifest, &signature)?;
         verified.check_file(path, bytes)?;
+        verified.evidence = Some(ManifestEvidence {
+            manifest,
+            signature,
+        });
         Ok(verified)
     }
 }
