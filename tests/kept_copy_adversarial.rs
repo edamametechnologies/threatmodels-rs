@@ -56,7 +56,11 @@ fn scratch(tag: &str) -> std::path::PathBuf {
     let dir = std::env::current_dir()
         .unwrap()
         .join("target")
-        .join(format!("adversarial-kept-copies-{}-{}", tag, std::process::id()));
+        .join(format!(
+            "adversarial-kept-copies-{}-{}",
+            tag,
+            std::process::id()
+        ));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
