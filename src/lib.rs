@@ -18,6 +18,8 @@ pub mod authenticity;
 pub mod testing;
 /// Shared HTTP client construction (workspace TLS trust policy / platform verifier).
 pub mod tls;
+/// Reading the lists of a published model entry by entry.
+pub mod tolerant;
 /// The last verified download of each model, kept across a restart.
 pub mod verified_copy;
 
