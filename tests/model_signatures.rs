@@ -252,6 +252,53 @@ async fn valid_signature_updates_and_reports_verified() {
     );
 }
 
+/// An update of this run confirms the published data when it downloads and
+/// accepts it, or when the data held already carries the published
+/// signature; a refused download, a failed fetch and the start (embedded
+/// snapshot) confirm nothing.
+#[tokio::test]
+async fn the_published_data_is_confirmed_only_by_an_update_that_found_it() {
+    let m = manifest("data", "main", 10, &[(DATA_FILE, REMOTE)]);
+    let s = envelope(vec![root_entry(&root_a(), &m)]);
+    let (base, _, _) = serve(layout(DATA_FILE, REMOTE, Some((m.clone(), s.clone())))).await;
+    let model_a = model(DATA_FILE, &base, Some(authenticator(&[&root_a()])));
+    assert!(!model_a.published_confirmed());
+    assert_eq!(
+        model_a.update("main", false, parse).await.unwrap(),
+        UpdateStatus::Updated
+    );
+    assert!(model_a.published_confirmed());
+
+    // The data held already carries the published signature.
+    let mut files = HashMap::new();
+    files.insert(format!("/main/{DATA_FILE}"), REMOTE.to_vec());
+    files.insert("/main/test-data.sig".to_string(), b"builtin-sig".to_vec());
+    let (base, _, _) = serve(files).await;
+    let model_b = model(DATA_FILE, &base, Some(authenticator(&[&root_a()])));
+    assert_eq!(
+        model_b.update("main", false, parse).await.unwrap(),
+        UpdateStatus::NotUpdated
+    );
+    assert!(model_b.published_confirmed());
+    assert_eq!(model_b.provenance(), ModelProvenance::Embedded);
+
+    // A refused download confirms nothing.
+    let tampered: &[u8] = br#"{"content":"evil","signature":"remote-sig"}"#;
+    let (base, _, _) = serve(layout(DATA_FILE, tampered, Some((m, s)))).await;
+    let model_c = model(DATA_FILE, &base, Some(authenticator(&[&root_a()])));
+    assert_eq!(
+        model_c.update("main", false, parse).await.unwrap(),
+        UpdateStatus::NotUpdated
+    );
+    assert!(!model_c.published_confirmed());
+
+    // Nor does a fetch that fails.
+    let (base, _, _) = serve(HashMap::new()).await;
+    let model_d = model(DATA_FILE, &base, Some(authenticator(&[&root_a()])));
+    assert!(model_d.update("main", false, parse).await.is_err());
+    assert!(!model_d.published_confirmed());
+}
+
 #[tokio::test]
 async fn exec_model_verified_with_root_signature() {
     let m = manifest("exec", "main", 10, &[(EXEC_FILE, REMOTE)]);

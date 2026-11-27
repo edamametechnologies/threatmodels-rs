@@ -262,6 +262,10 @@ pub struct CloudModel<T: CloudSignature + Send + Sync + 'static> {
     is_custom: Arc<AtomicBool>,
     builtin_data: Arc<T>,
     update_in_progress: Arc<AtomicBool>,
+    /// An update of this run found the published data: it downloaded and
+    /// accepted it, or found the data it holds carrying the published
+    /// signature. Never cleared during the run.
+    published_confirmed: Arc<AtomicBool>,
     base_url: String,
     authenticator: Option<Arc<ModelAuthenticator>>,
     provenance: Arc<AtomicU8>,
@@ -333,6 +337,7 @@ where
             is_custom: Arc::new(AtomicBool::new(false)),
             builtin_data,
             update_in_progress: Arc::new(AtomicBool::new(false)),
+            published_confirmed: Arc::new(AtomicBool::new(false)),
             base_url: BASE_URL.to_string(),
             authenticator: ModelAuthenticator::production(),
             provenance: Arc::new(AtomicU8::new(ModelProvenance::Embedded.to_u8())),
@@ -551,6 +556,14 @@ where
         self.authenticator.is_some()
     }
 
+    /// Whether an update of this run found the published data: downloaded
+    /// and accepted, or the data held already carrying the published
+    /// signature. `false` until then (the embedded snapshot, a kept copy,
+    /// a failed or refused update, an update in progress elsewhere).
+    pub fn published_confirmed(&self) -> bool {
+        self.published_confirmed.load(Ordering::Acquire)
+    }
+
     /// Where the current data came from.
     pub fn provenance(&self) -> ModelProvenance {
         ModelProvenance::from_u8(self.provenance.load(Ordering::Acquire))
@@ -579,6 +592,7 @@ where
             is_custom: Arc::new(AtomicBool::new(false)),
             builtin_data,
             update_in_progress: Arc::new(AtomicBool::new(false)),
+            published_confirmed: Arc::new(AtomicBool::new(false)),
             base_url: BASE_URL.to_string(),
             authenticator: ModelAuthenticator::production(),
             provenance: Arc::new(AtomicU8::new(ModelProvenance::Embedded.to_u8())),
@@ -869,6 +883,7 @@ where
                 "No update required for file: '{}'. Signatures match.",
                 self.file_name
             );
+            self.published_confirmed.store(true, Ordering::Release);
             return Ok(UpdateStatus::NotUpdated);
         }
 
@@ -987,6 +1002,7 @@ where
                             *data = new_data;
                         }
                         self.set_provenance(downloaded_provenance);
+                        self.published_confirmed.store(true, Ordering::Release);
                         info!("Successfully updated file: '{}'", self.file_name);
                         if let Some(evidence) = evidence {
                             self.keep_verified_download(branch, new_signature, json_text, evidence)
