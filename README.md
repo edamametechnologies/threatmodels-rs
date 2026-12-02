@@ -248,8 +248,8 @@ production keys verify them and that their sequences are the floors. A floor
 must never exceed a sequence `main` serves, or every verifying client refuses
 every download of that scope; sequences only grow (a manifest's sequence is
 the Unix time it was built), so a floor taken from `main` stays safe. Current
-floors (2026-09-29, the first signed manifests): exec 1790681588, data
-1790684367.
+floors (2026-12-02): exec 1794238855, data 1796239733 (the first signed
+manifests, 2026-09-29, were exec 1790681588 and data 1790684367).
 
 ## Configuration
 

@@ -82,9 +82,11 @@ pub const PRODUCTION_ROOT_KEYS: &[&str] = &[
 /// floor taken from what `main` serves stays safe.
 ///
 /// Set 2026-09-29 to the first signed manifests: exec 1790681588 (root A),
-/// data 1790684367 (CI key c00da6eb02879a2d, certified by root A).
-pub const EMBEDDED_SEQUENCE_FLOOR_EXEC: u64 = 1_790_681_588;
-pub const EMBEDDED_SEQUENCE_FLOOR_DATA: u64 = 1_790_684_367;
+/// data 1790684367 (CI key c00da6eb02879a2d, certified by root A). Raised
+/// 2026-12-02 to the manifests `main` served: exec 1794238855 (root A,
+/// issued 2026-11-09), data 1796239733 (the same CI key, issued 2026-12-02).
+pub const EMBEDDED_SEQUENCE_FLOOR_EXEC: u64 = 1_794_238_855;
+pub const EMBEDDED_SEQUENCE_FLOOR_DATA: u64 = 1_796_239_733;
 
 #[cfg(feature = "model-signatures")]
 const _: () = assert!(

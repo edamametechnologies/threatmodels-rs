@@ -23,10 +23,10 @@ const DATA_SIGNATURE: &[u8] = include_bytes!("fixtures/production/manifest-data.
 const ROOT_A_KEY_ID: &str = "93295ebcb9a6ec08";
 
 /// The data manifest is signed by the CI key, whose certificate expires on
-/// 2026-12-28: verify at the time that manifest was issued (2026-09-29
-/// 12:19:27Z), not by the wall clock.
+/// 2026-12-28: verify at the time that manifest was issued (2026-12-02
+/// 19:28:53Z), not by the wall clock.
 fn data_manifest_issue_time() -> u64 {
-    1_790_684_367
+    1_796_239_733
 }
 
 fn production_roots() -> Vec<TrustedKey> {
