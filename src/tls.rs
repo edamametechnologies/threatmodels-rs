@@ -44,7 +44,11 @@ fn platform_client_config() -> rustls::ClientConfig {
         .get_or_init(|| {
             // Pin the ring provider explicitly so we never depend on a
             // process-default provider being installed, and so the provider
-            // matches reqwest's ring backend.
+            // matches reqwest's ring backend. rustls 0.23.48 deprecates the
+            // ring provider for lacking post-quantum key exchange; moving to
+            // another provider is a change of crypto backend on every target
+            // (mobile included), planned separately.
+            #[allow(deprecated)]
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             let mut config = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
